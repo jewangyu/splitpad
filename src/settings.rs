@@ -3,7 +3,7 @@
 
 use crate::app;
 use crate::autostart;
-use crate::config::{Config, DragModifier, ACTIONS};
+use crate::config::{Config, DragModifier, ACTIONS, GAP_RANGE};
 use std::cell::RefCell;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -34,6 +34,7 @@ const ID_EDIT_FILE: usize = 300;
 const ID_DEFAULTS: usize = 301;
 const ID_ZONES: usize = 302;
 const ID_HOTKEY0: i32 = 200;
+const ID_GAP: i32 = 103;
 
 // Layout, in 96-DPI pixels.
 const MARGIN: i32 = 12;
@@ -52,6 +53,7 @@ struct Ui {
     autostart: HWND,
     drag: HWND,
     modifier: HWND,
+    gap: HWND,
     edits: Vec<HWND>,
     client_h: i32,
 }
@@ -123,6 +125,7 @@ fn fill(ui: &Ui, cfg: &Config) {
     send(ui.drag, BM_SETCHECK, cfg.drag.enabled as usize, 0);
     let sel = DragModifier::ALL.iter().position(|m| *m == cfg.drag.modifier).unwrap_or(0);
     send(ui.modifier, CB_SETCURSEL, sel, 0);
+    set_text(ui.gap, &cfg.gap.to_string());
     for ((name, _, _), edit) in ACTIONS.iter().zip(&ui.edits) {
         set_text(*edit, cfg.hotkey_specs.get(*name).map(String::as_str).unwrap_or(""));
     }
@@ -131,7 +134,7 @@ fn fill(ui: &Ui, cfg: &Config) {
 fn save(hwnd: HWND) {
     // Read the controls first, then act without holding the RefCell: message
     // boxes run a modal loop that can call back into this window.
-    let Some((autostart_on, drag_on, modifier, specs)) = UI.with_borrow(|u| {
+    let Some((autostart_on, drag_on, modifier, gap_text, specs)) = UI.with_borrow(|u| {
         let ui = u.as_ref()?;
         let sel = send(ui.modifier, CB_GETCURSEL, 0, 0).max(0) as usize;
         let specs: Vec<(String, String)> = ACTIONS
@@ -143,6 +146,7 @@ fn save(hwnd: HWND) {
             send(ui.autostart, BM_GETCHECK, 0, 0) == 1,
             send(ui.drag, BM_GETCHECK, 0, 0) == 1,
             DragModifier::ALL[sel.min(2)],
+            get_text(ui.gap),
             specs,
         ))
     }) else {
@@ -152,6 +156,16 @@ fn save(hwnd: HWND) {
     let mut cfg = app::current_config();
     cfg.drag.enabled = drag_on;
     cfg.drag.modifier = modifier;
+    match gap_text.trim().parse::<i32>() {
+        Ok(g) if GAP_RANGE.contains(&g) => cfg.gap = g,
+        _ => {
+            app::message_box(
+                &format!("Space between windows must be a whole number from {} to {}.", GAP_RANGE.start(), GAP_RANGE.end()),
+                MB_ICONWARNING,
+            );
+            return;
+        }
+    }
     for (name, spec) in specs {
         cfg.hotkey_specs.insert(name, spec);
     }
@@ -286,7 +300,7 @@ pub fn show() {
 
         // General.
         let mut y = 8;
-        items.push((child(hwnd, w!("BUTTON"), "General", BS_GROUPBOX, none, -1), [MARGIN, y, inner, 88]));
+        items.push((child(hwnd, w!("BUTTON"), "General", BS_GROUPBOX, none, -1), [MARGIN, y, inner, 120]));
         let autostart = child(hwnd, w!("BUTTON"), "Start Splitpad when Windows starts", BS_AUTOCHECKBOX | tab | WS_GROUP.0, none, ID_AUTOSTART);
         items.push((autostart, [MARGIN + 12, y + 24, inner - 24, CTRL_H]));
         let drag = child(hwnd, w!("BUTTON"), "Snap windows into zones while dragging with", BS_AUTOCHECKBOX | tab, none, ID_DRAG);
@@ -295,12 +309,19 @@ pub fn show() {
         items.push((modifier, [MARGIN + 12 + 268, y + 53, 80, 120]));
         items.push((child(hwnd, w!("STATIC"), "held", SS_CENTERIMAGE, none, -1), [MARGIN + 12 + 354, y + 54, 40, CTRL_H]));
         items.push((child(hwnd, w!("BUTTON"), "Edit zones…", tab, none, ID_ZONES as i32), [CLIENT_W - MARGIN - 12 - 110, y + 52, 110, 27]));
+        items.push((child(hwnd, w!("STATIC"), "Space between windows:", SS_CENTERIMAGE, none, -1), [MARGIN + 12, y + 86, 150, CTRL_H]));
+        let gap = child(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL | tab, WS_EX_CLIENTEDGE, ID_GAP);
+        items.push((gap, [MARGIN + 12 + 152, y + 86, 48, CTRL_H]));
+        items.push((
+            child(hwnd, w!("STATIC"), "px    (-1 = no double border line, 0 = touching, 8 = 8 px gaps)", SS_CENTERIMAGE, none, -1),
+            [MARGIN + 12 + 206, y + 86, inner - 230, CTRL_H],
+        ));
         for m in ["Shift", "Ctrl", "Alt"] {
             send(modifier, CB_ADDSTRING, 0, HSTRING::from(m).as_ptr() as isize);
         }
 
         // Hotkeys, in two columns.
-        y += 100;
+        y += 132;
         let rows = ACTIONS.len().div_ceil(2) as i32;
         let group_h = 30 + rows * ROW_H + 30;
         items.push((child(hwnd, w!("BUTTON"), "Hotkeys", BS_GROUPBOX, none, -1), [MARGIN, y, inner, group_h]));
@@ -328,7 +349,7 @@ pub fn show() {
         items.push((child(hwnd, w!("BUTTON"), "Cancel", tab, none, ID_CANCEL as i32), [CLIENT_W - MARGIN - 90, y, 90, 28]));
         let client_h = y + 28 + MARGIN;
 
-        let mut ui = Ui { hwnd, font: HFONT::default(), items, autostart, drag, modifier, edits, client_h };
+        let mut ui = Ui { hwnd, font: HFONT::default(), items, autostart, drag, modifier, gap, edits, client_h };
         let dpi = GetDpiForWindow(hwnd);
         relayout(&mut ui, dpi);
         fill(&ui, &app::current_config());

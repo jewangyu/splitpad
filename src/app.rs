@@ -169,7 +169,7 @@ fn on_hotkey(id: usize) {
     let result = match action {
         Action::Slot(d) => {
             let cycle = STATE.with_borrow(|s| s.as_ref().unwrap().config.cycles[Slot::from_digit(d).unwrap().index()].clone());
-            win::apply_cycle(hwnd, &cycle).map(|_| ())
+            win::apply_cycle(hwnd, &cycle, current_config().gap).map(|_| ())
         }
         Action::ToggleMaximize => {
             win::toggle_maximize(hwnd);
@@ -281,7 +281,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         },
         WM_TIMER if wp.0 == drag::TIMER_ID => drag::tick(),
         drag::WM_DRAG_DROP => {
-            if let Some(r) = drag::drop_pending() {
+            if let Some(r) = drag::drop_pending(current_config().gap) {
                 log(&format!("drag drop: {}", r.map(|_| "ok".to_string()).unwrap_or_else(|e| e.to_string())));
             }
         }

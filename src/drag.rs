@@ -226,9 +226,12 @@ fn end(hwnd: HWND) {
 }
 
 /// Called on WM_DRAG_DROP: snaps the dropped window into its zone.
-pub fn drop_pending() -> Option<Result<(), win::PlaceError>> {
+pub fn drop_pending(gap: i32) -> Option<Result<(), win::PlaceError>> {
     let (hwnd, zone) = STATE.with_borrow_mut(|s| s.pending_drop.take())?;
-    Some(win::place(hwnd, zone))
+    let cx = (zone.left + zone.right) / 2;
+    let cy = (zone.top + zone.bottom) / 2;
+    let target = win::work_area_at(cx, cy).map_or(zone, |work| layout::apply_gap(zone, work, gap));
+    Some(win::place(hwnd, target))
 }
 
 /// Installs the hook (once) and applies new settings.

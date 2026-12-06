@@ -93,7 +93,20 @@ struct RawDrag {
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
+struct RawGeneral {
+    gap: Option<i32>,
+}
+
+/// Default space between windows: overlap by 1 px so the borders of
+/// neighbouring windows stack into one line.
+pub const DEFAULT_GAP: i32 = -1;
+pub const GAP_RANGE: std::ops::RangeInclusive<i32> = -10..=100;
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct RawConfig {
+    #[serde(default)]
+    general: RawGeneral,
     #[serde(default)]
     hotkeys: BTreeMap<String, String>,
     #[serde(default)]
@@ -111,6 +124,8 @@ pub struct Config {
     /// Layouts from the file, kept so saving from the settings window preserves them.
     pub layout_overrides: BTreeMap<String, Vec<[f64; 4]>>,
     pub drag: DragSettings,
+    /// Space between tiled windows in pixels; negative overlaps borders.
+    pub gap: i32,
 }
 
 fn check_rects(what: &str, rects: &[[f64; 4]]) -> Result<Vec<Ratio>, String> {
@@ -191,9 +206,13 @@ impl Config {
             },
         };
         let drag = DragSettings { enabled: raw.drag.enabled.unwrap_or(true), modifier, zones, custom_zones };
+        let gap = raw.general.gap.unwrap_or(DEFAULT_GAP);
+        if !GAP_RANGE.contains(&gap) {
+            errors.push(format!("[general] gap = {gap}: use a number from {} to {}", GAP_RANGE.start(), GAP_RANGE.end()));
+        }
 
         if errors.is_empty() {
-            Ok(Config { bindings, hotkey_specs: raw.hotkeys, cycles, layout_overrides: raw.layouts, drag })
+            Ok(Config { bindings, hotkey_specs: raw.hotkeys, cycles, layout_overrides: raw.layouts, drag, gap })
         } else {
             Err(errors)
         }
@@ -203,6 +222,9 @@ impl Config {
     /// from the template are kept; layout and zone overrides are preserved.
     pub fn to_toml(&self) -> String {
         let mut out = String::from(HEADER);
+        out.push_str("\n[general]\n");
+        out.push_str(GENERAL_HELP);
+        out.push_str(&format!("gap = {}\n", self.gap));
         out.push_str("\n[hotkeys]\n");
         out.push_str(HOTKEYS_HELP);
         for (name, label, _) in ACTIONS {
@@ -238,6 +260,12 @@ fn rects_toml(rects: impl Iterator<Item = [f64; 4]>) -> String {
 const HEADER: &str = "# Splitpad configuration. Edit here or in the Settings window.\n\
 # After editing this file, choose \"Reload config\" in the tray menu.\n";
 
+const GENERAL_HELP: &str = "\
+# Space between tiled windows, in pixels. 0 = windows touch (their 1 px
+# borders show as a double line). -1 = overlap by a pixel so the borders
+# stack into one line. 8 = an 8 px gap between windows and at screen edges.
+";
+
 const HOTKEYS_HELP: &str = "\
 # Modifiers: ctrl, alt, shift, win. Keys: a-z, 0-9, num0-num9, f1-f24,
 # left, right, up, down, home, end, pageup, pagedown, insert, delete, space.
@@ -269,6 +297,7 @@ const LAYOUTS_HELP: &str = "\
 pub const DEFAULT_TOML: &str = concat!(
     "# Splitpad configuration. Edit here or in the Settings window.\n",
     "# After editing this file, choose \"Reload config\" in the tray menu.\n",
+    "\n[general]\ngap = -1\n",
     "\n[hotkeys]\n",
     "slot7 = \"ctrl+alt+num7\"\nslot8 = \"ctrl+alt+num8\"\nslot9 = \"ctrl+alt+num9\"\n",
     "slot4 = \"ctrl+alt+num4\"\nslot5 = \"ctrl+alt+num5\"\nslot6 = \"ctrl+alt+num6\"\n",
@@ -322,6 +351,18 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.len(), 4, "{e:?}");
+    }
+
+    #[test]
+    fn gap_setting() {
+        assert_eq!(Config::default_config().gap, -1);
+        assert_eq!(Config::parse("[general]\ngap = 8\n").unwrap().gap, 8);
+        // Old config files without [general] get the default.
+        assert_eq!(Config::parse("[hotkeys]\nslot1 = \"ctrl+alt+num1\"\n").unwrap().gap, -1);
+        assert!(Config::parse("[general]\ngap = 500\n").is_err());
+        let mut c = Config::default_config();
+        c.gap = 12;
+        assert_eq!(Config::parse(&c.to_toml()).unwrap().gap, 12);
     }
 
     #[test]

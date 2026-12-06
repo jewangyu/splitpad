@@ -189,7 +189,7 @@ pub fn place(hwnd: HWND, target: Rect) -> Result<(), PlaceError> {
 }
 
 /// Puts the window in the next size of `cycle` on its current monitor.
-pub fn apply_cycle(hwnd: HWND, cycle: &[layout::Ratio]) -> Result<Rect, PlaceError> {
+pub fn apply_cycle(hwnd: HWND, cycle: &[layout::Ratio], gap: i32) -> Result<Rect, PlaceError> {
     let mon = monitor_of(hwnd).ok_or(PlaceError::NotEligible("no monitor"))?;
     // A maximized window never matches a cycle step, so start from the first.
     let current = if unsafe { IsZoomed(hwnd) }.as_bool() {
@@ -197,9 +197,16 @@ pub fn apply_cycle(hwnd: HWND, cycle: &[layout::Ratio]) -> Result<Rect, PlaceErr
     } else {
         visible_frame(hwnd)?
     };
-    let target = layout::next_rect(mon.work, cycle, current).ok_or(PlaceError::NotEligible("empty layout"))?;
+    let target = layout::next_rect(mon.work, cycle, current, gap).ok_or(PlaceError::NotEligible("empty layout"))?;
     place(hwnd, target)?;
     Ok(target)
+}
+
+/// Work area of the monitor containing the point.
+pub fn work_area_at(x: i32, y: i32) -> Option<Rect> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::MonitorFromPoint;
+    monitor_info(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) }).map(|m| m.work)
 }
 
 pub fn toggle_maximize(hwnd: HWND) {

@@ -28,7 +28,7 @@ fn cli(args: &[String]) -> Result<(), String> {
     let cfg = config::Config::parse(config::DEFAULT_TOML).map_err(|e| e.join("\n"))?;
     if let Some(d) = get("--apply") {
         let slot = d.parse::<u8>().ok().and_then(layout::Slot::from_digit).ok_or("slot must be 1-9")?;
-        let t = win::apply_cycle(hwnd, &cfg.cycles[slot.index()]).map_err(|e| e.to_string())?;
+        let t = win::apply_cycle(hwnd, &cfg.cycles[slot.index()], cfg.gap).map_err(|e| e.to_string())?;
         println!("target {t:?}");
     } else if let Some(dir) = get("--monitor") {
         win::move_to_monitor(hwnd, if dir == "prev" { -1 } else { 1 }).map_err(|e| e.to_string())?;

@@ -138,16 +138,51 @@ pub fn default_cycles() -> [Vec<Ratio>; 9] {
 /// Some apps snap their size to a character grid (terminals) or round odd pixels.
 pub const MATCH_TOLERANCE: i32 = 4;
 
+/// Applies the "space between windows" setting to a tile `r` inside `work`.
+/// - `gap > 0`: inner edges move in by half the gap each (so neighbours end up
+///   `gap` apart) and edges on the screen border move in by the full gap.
+/// - `gap < 0`: inner edges move *out* by `-gap`, so neighbouring windows
+///   overlap and their 1 px borders stack into a single line. Screen-border
+///   edges stay put.
+/// - `gap == 0`: unchanged; neighbouring windows touch.
+pub fn apply_gap(r: Rect, work: Rect, gap: i32) -> Rect {
+    if gap == 0 {
+        return r;
+    }
+    let at = |a: i32, b: i32| (a - b).abs() <= 2;
+    let (first_half, second_half) = (gap / 2, gap - gap / 2);
+    let shift = |on_screen: bool, inner: i32| -> i32 {
+        match (gap > 0, on_screen) {
+            (true, true) => gap,
+            (true, false) => inner,
+            (false, true) => 0,
+            (false, false) => gap, // negative: moves outward
+        }
+    };
+    let out = Rect {
+        left: r.left + shift(at(r.left, work.left), first_half),
+        top: r.top + shift(at(r.top, work.top), first_half),
+        right: r.right - shift(at(r.right, work.right), second_half),
+        bottom: r.bottom - shift(at(r.bottom, work.bottom), second_half),
+    };
+    // Never shrink a window to nothing with a silly gap value.
+    if out.width() < 50 || out.height() < 50 {
+        r
+    } else {
+        out
+    }
+}
+
 /// Picks the next rect for a window currently at `current` (its visible frame).
 /// If `current` matches step *i* of the cycle, returns step *i + 1* (wrapping);
 /// otherwise returns the first step. This needs no stored state, as in the original.
-pub fn next_rect(work: Rect, cycle: &[Ratio], current: Rect) -> Option<Rect> {
-    let first = cycle.first()?.resolve(work);
-    let pos = cycle
-        .iter()
-        .position(|r| r.resolve(work).approx_eq(&current, MATCH_TOLERANCE));
+/// Rects are compared and returned with `gap` applied.
+pub fn next_rect(work: Rect, cycle: &[Ratio], current: Rect, gap: i32) -> Option<Rect> {
+    let step = |r: &Ratio| apply_gap(r.resolve(work), work, gap);
+    let first = step(cycle.first()?);
+    let pos = cycle.iter().position(|r| step(r).approx_eq(&current, MATCH_TOLERANCE));
     Some(match pos {
-        Some(i) => cycle[(i + 1) % cycle.len()].resolve(work),
+        Some(i) => step(&cycle[(i + 1) % cycle.len()]),
         None => first,
     })
 }
@@ -274,6 +309,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gap_overlaps_inner_edges_only() {
+        let left = Rect::new(0, 0, 960, 1032);
+        let right = Rect::new(960, 0, 1920, 1032);
+        // -1: inner edges grow by 1 px so borders stack; screen edges stay.
+        assert_eq!(apply_gap(left, WORK, -1), Rect::new(0, 0, 961, 1032));
+        assert_eq!(apply_gap(right, WORK, -1), Rect::new(959, 0, 1920, 1032));
+        // 0: unchanged.
+        assert_eq!(apply_gap(left, WORK, 0), left);
+    }
+
+    #[test]
+    fn positive_gap_spaces_windows_evenly() {
+        let left = apply_gap(Rect::new(0, 0, 960, 1032), WORK, 8);
+        let right = apply_gap(Rect::new(960, 0, 1920, 1032), WORK, 8);
+        assert_eq!(left, Rect::new(8, 8, 956, 1024));
+        assert_eq!(right, Rect::new(964, 8, 1912, 1024));
+        assert_eq!(right.left - left.right, 8);
+        // Absurd gaps leave the rect alone.
+        assert_eq!(apply_gap(Rect::new(0, 0, 60, 60), WORK, 40), Rect::new(0, 0, 60, 60));
+    }
+
+    #[test]
+    fn cycling_works_with_gap() {
+        let cycle = &default_cycles()[Slot::Left.index()];
+        let s0 = next_rect(WORK, cycle, Rect::new(1, 2, 3, 4), -1).unwrap();
+        assert_eq!(s0, Rect::new(0, 0, 961, 1032));
+        let s1 = next_rect(WORK, cycle, s0, -1).unwrap();
+        assert_eq!(s1, Rect::new(0, 0, 641, 1032));
+        let s0 = next_rect(WORK, cycle, Rect::new(1, 2, 3, 4), 12).unwrap();
+        assert_eq!(next_rect(WORK, cycle, s0, 12).unwrap(), apply_gap(cycle[1].resolve(WORK), WORK, 12));
+    }
+
+    #[test]
     fn drawing_snaps_to_grid() {
         // Rough drag from near the left edge to about a third across, full height.
         let r = rect_from_points(WORK, (5, 3), (650, 1030), true).unwrap();
@@ -381,10 +449,10 @@ mod tests {
         let steps: Vec<Rect> = cycle.iter().map(|r| r.resolve(WORK)).collect();
         // Unknown position -> first step.
         let random = Rect::new(100, 100, 500, 500);
-        assert_eq!(next_rect(WORK, cycle, random), Some(steps[0]));
-        assert_eq!(next_rect(WORK, cycle, steps[0]), Some(steps[1]));
-        assert_eq!(next_rect(WORK, cycle, steps[1]), Some(steps[2]));
-        assert_eq!(next_rect(WORK, cycle, steps[2]), Some(steps[0]));
+        assert_eq!(next_rect(WORK, cycle, random, 0), Some(steps[0]));
+        assert_eq!(next_rect(WORK, cycle, steps[0], 0), Some(steps[1]));
+        assert_eq!(next_rect(WORK, cycle, steps[1], 0), Some(steps[2]));
+        assert_eq!(next_rect(WORK, cycle, steps[2], 0), Some(steps[0]));
     }
 
     #[test]
@@ -392,12 +460,12 @@ mod tests {
         let cycle = &default_cycles()[Slot::Left.index()];
         let s0 = cycle[0].resolve(WORK);
         let nudged = Rect { right: s0.right - 3, bottom: s0.bottom - 2, ..s0 };
-        assert_eq!(next_rect(WORK, cycle, nudged), Some(cycle[1].resolve(WORK)));
+        assert_eq!(next_rect(WORK, cycle, nudged, 0), Some(cycle[1].resolve(WORK)));
     }
 
     #[test]
     fn empty_cycle_gives_none() {
-        assert_eq!(next_rect(WORK, &[], WORK), None);
+        assert_eq!(next_rect(WORK, &[], WORK, 0), None);
     }
 
     #[test]
