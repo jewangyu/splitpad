@@ -31,6 +31,12 @@ const BUTTONS: [(usize, &str, &str); 7] = [
     (7, "Cancel", ""),
 ];
 const ID_CLEAR: usize = 5;
+/// "Zones for: all monitors / this monitor only" drop-down.
+const ID_SCOPE: usize = 8;
+const CB_ADDSTRING: u32 = 0x143;
+const CB_GETCURSEL: u32 = 0x147;
+const CB_SETCURSEL: u32 = 0x14E;
+const CBN_CLOSEUP: usize = 8;
 const ID_SAVE: usize = 6;
 const ID_CANCEL: usize = 7;
 
@@ -40,6 +46,9 @@ struct Editor {
     toolbar_font: HFONT,
     /// Work area in screen pixels; the canvas covers exactly this.
     work: Rect,
+    /// Monitor size key for per-monitor zones, e.g. "3440x1440".
+    monitor_key: String,
+    scope: HWND,
     zones: Vec<Ratio>,
     selected: Option<usize>,
     /// Zone under the mouse, highlighted so overlapping zones are easy to tell apart.
@@ -221,13 +230,18 @@ fn close() {
 }
 
 fn save() {
-    let Some((zones, preview)) = ED.with_borrow(|e| e.as_ref().map(|e| (e.zones.clone(), e.preview))) else { return };
+    let Some((zones, preview, key, scope)) =
+        ED.with_borrow(|e| e.as_ref().map(|e| (e.zones.clone(), e.preview, e.monitor_key.clone(), e.scope)))
+    else {
+        return;
+    };
+    let this_monitor_only = unsafe { SendMessageW(scope, CB_GETCURSEL, None, None) }.0 == 1;
     if zones.is_empty() {
         app::message_box("Draw at least one zone, or pick a preset.", MB_ICONINFORMATION);
         return;
     }
     if !preview {
-        if let Err(e) = app::save_zones(zones) {
+        if let Err(e) = app::save_zones(zones, &key, this_monitor_only) {
             app::message_box(&e, MB_ICONERROR);
             return;
         }
@@ -384,7 +398,18 @@ unsafe extern "system" fn canvas_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 unsafe extern "system" fn toolbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_COMMAND => command(wp.0 & 0xFFFF),
+        // The drop-down keeps focus while open; hand it back to the canvas after.
+        WM_COMMAND if wp.0 & 0xFFFF == ID_SCOPE => {
+            if (wp.0 >> 16) & 0xFFFF == CBN_CLOSEUP {
+                let h = window();
+                if !h.is_invalid() {
+                    unsafe {
+                        let _ = SetFocus(Some(h));
+                    }
+                }
+            }
+        }
+        WM_COMMAND if (wp.0 >> 16) & 0xFFFF == 0 => command(wp.0 & 0xFFFF),
         WM_CLOSE => close(),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
@@ -405,8 +430,8 @@ fn register(class: PCWSTR, proc_: WNDPROC, bg: HBRUSH) {
     }
 }
 
-/// Opens the editor on the monitor under the cursor, starting from `zones`.
-pub fn show(zones: Vec<Ratio>, preview: bool) {
+/// Opens the editor on the monitor under the cursor, with that monitor's zones.
+pub fn show(drag: &crate::config::DragSettings, preview: bool) {
     if !window().is_invalid() {
         unsafe {
             let _ = SetForegroundWindow(window());
@@ -416,9 +441,11 @@ pub fn show(zones: Vec<Ratio>, preview: bool) {
     unsafe {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
-        let work: Rect = mi.rcWork.into();
+        let Some(mon) = crate::win::monitor_at(pt.x, pt.y) else { return };
+        let work = mon.work;
+        let monitor_key = mon.key();
+        let zones: Vec<Ratio> = drag.zones_for(&monitor_key).to_vec();
+        let has_own = drag.per_monitor.contains_key(&monitor_key);
         let instance = GetModuleHandleW(None).unwrap_or_default();
 
         register(w!("SplitpadZoneEditor"), Some(canvas_proc), HBRUSH::default());
@@ -446,7 +473,8 @@ pub fn show(zones: Vec<Ratio>, preview: bool) {
         let s = |v: i32| v * dpi / 96;
         let widths = [80, 70, 130, 80, 64, 80, 80];
         let (gap, bh, pad) = (s(6), s(30), s(8));
-        let total: i32 = widths.iter().map(|w| s(*w)).sum::<i32>() + gap * (widths.len() as i32 - 1) + pad * 2 + s(12);
+        let scope_w = s(250);
+        let total: i32 = scope_w + gap * 2 + widths.iter().map(|w| s(*w)).sum::<i32>() + gap * (widths.len() as i32 - 1) + pad * 2 + s(12);
         let th = bh + pad * 2;
         let tx = work.left + (work.width() - total) / 2;
         let ty = work.top + s(16);
@@ -468,7 +496,29 @@ pub fn show(zones: Vec<Ratio>, preview: bool) {
         let mut ncm = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
         let _ = SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, ncm.cbSize, Some(&mut ncm as *mut _ as *mut _), 0, dpi as u32);
         let tfont = CreateFontIndirectW(&ncm.lfMessageFont);
-        let mut x = pad;
+        let scope = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("COMBOBOX"),
+            w!(""),
+            WINDOW_STYLE(0x3) | WS_CHILD | WS_VISIBLE | WS_VSCROLL, // CBS_DROPDOWNLIST
+            pad,
+            pad + (bh - s(24)) / 2,
+            scope_w,
+            s(120),
+            Some(toolbar),
+            Some(HMENU(ID_SCOPE as isize as *mut _)),
+            None,
+            None,
+        )
+        .unwrap_or_default();
+        SendMessageW(scope, WM_SETFONT, Some(WPARAM(tfont.0 as usize)), Some(LPARAM(1)));
+        let size = monitor_key.replace('x', " × ");
+        for item in ["Zones for all monitors".to_string(), format!("Zones for this {size} monitor only")] {
+            let text = HSTRING::from(item);
+            SendMessageW(scope, CB_ADDSTRING, None, Some(LPARAM(text.as_ptr() as isize)));
+        }
+        SendMessageW(scope, CB_SETCURSEL, Some(WPARAM(has_own as usize)), None);
+        let mut x = pad + scope_w + gap * 2;
         for ((id, label, _), bw) in BUTTONS.iter().zip(widths) {
             // Visual gap before Save/Cancel.
             if *id == ID_SAVE {
@@ -500,6 +550,8 @@ pub fn show(zones: Vec<Ratio>, preview: bool) {
                 toolbar,
                 toolbar_font: tfont,
                 work,
+                monitor_key,
+                scope,
                 zones,
                 selected: None,
                 hover: None,

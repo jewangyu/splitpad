@@ -304,9 +304,103 @@ pub fn zone_preset(name: &str) -> Vec<Ratio> {
     }
 }
 
+/// Mosaic: `n` tiles filling `work` in a grid. The column count is chosen so
+/// tiles are closest to a comfortable 4:3-ish shape (so an ultrawide gets more
+/// columns). Tiles go row by row; the last row's tiles widen to fill it.
+pub fn mosaic_rects(work: Rect, n: usize) -> Vec<Rect> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let (w, h) = (work.width().max(1) as f64, work.height().max(1) as f64);
+    let target = 1.4_f64;
+    let cols = (1..=n)
+        .min_by(|&a, &b| {
+            let score = |c: usize| {
+                let rows = n.div_ceil(c);
+                // Penalise empty cells so 5 windows don't become a 3×3 with holes.
+                let empty = (rows * c - n) as f64;
+                ((w / c as f64) / (h / rows as f64) / target).ln().abs() + empty * 0.35
+            };
+            score(a).total_cmp(&score(b))
+        })
+        .unwrap_or(1);
+    let rows = n.div_ceil(cols);
+    let mut out = Vec::with_capacity(n);
+    for row in 0..rows {
+        let in_row = if row == rows - 1 { n - cols * (rows - 1) } else { cols };
+        let top = work.top + (h * row as f64 / rows as f64).round() as i32;
+        let bottom = work.top + (h * (row + 1) as f64 / rows as f64).round() as i32;
+        for c in 0..in_row {
+            let left = work.left + (w * c as f64 / in_row as f64).round() as i32;
+            let right = work.left + (w * (c + 1) as f64 / in_row as f64).round() as i32;
+            out.push(Rect { left, top, right, bottom });
+        }
+    }
+    out
+}
+
+/// Matches windows to mosaic tiles so they move as little as possible: the
+/// closest (window centre, tile centre) pair is matched first, then the next
+/// closest among those left, and so on. Returns the window index for each tile.
+pub fn assign_tiles(frames: &[Rect], tiles: &[Rect]) -> Vec<usize> {
+    let centre = |r: &Rect| ((r.left + r.right) as i64, (r.top + r.bottom) as i64);
+    let mut pairs: Vec<(i64, usize, usize)> = Vec::with_capacity(frames.len() * tiles.len());
+    for (w, f) in frames.iter().enumerate() {
+        for (t, tile) in tiles.iter().enumerate() {
+            let (a, b) = (centre(f), centre(tile));
+            pairs.push(((a.0 - b.0).pow(2) + (a.1 - b.1).pow(2), w, t));
+        }
+    }
+    pairs.sort();
+    let mut window_for = vec![usize::MAX; tiles.len()];
+    let mut used = vec![false; frames.len()];
+    for (_, w, t) in pairs {
+        if !used[w] && window_for[t] == usize::MAX {
+            used[w] = true;
+            window_for[t] = w;
+        }
+    }
+    window_for
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mosaic_fills_screen() {
+        assert!(mosaic_rects(WORK, 0).is_empty());
+        assert_eq!(mosaic_rects(WORK, 1), vec![WORK]);
+        // Two windows on 1080p: side by side.
+        assert_eq!(mosaic_rects(WORK, 2), vec![Rect::new(0, 0, 960, 1032), Rect::new(960, 0, 1920, 1032)]);
+        // Four: 2×2.
+        let four = mosaic_rects(WORK, 4);
+        assert_eq!(four[3], Rect::new(960, 516, 1920, 1032));
+        // Ultrawide with 3 windows: three columns.
+        let uw = Rect::new(0, 0, 3440, 1392);
+        let three = mosaic_rects(uw, 3);
+        assert!(three.iter().all(|r| r.top == 0 && r.bottom == 1392), "{three:?}");
+        // Every count covers the whole area exactly (sum of areas).
+        for n in 1..=12 {
+            let tiles = mosaic_rects(WORK, n);
+            assert_eq!(tiles.len(), n);
+            let area: i64 = tiles.iter().map(|r| r.width() as i64 * r.height() as i64).sum();
+            assert_eq!(area, 1920 * 1032, "n={n}");
+        }
+    }
+
+    #[test]
+    fn tiles_go_to_nearest_windows() {
+        let tiles = mosaic_rects(WORK, 2); // left half, right half
+        // Window A sits on the right, B on the left: they keep their sides.
+        let frames = [Rect::new(1200, 100, 1800, 900), Rect::new(100, 100, 700, 900)];
+        assert_eq!(assign_tiles(&frames, &tiles), vec![1, 0]);
+        // Every window gets exactly one tile.
+        let frames = [Rect::new(0, 0, 10, 10); 5];
+        let mut got = assign_tiles(&frames, &mosaic_rects(WORK, 5));
+        got.sort();
+        assert_eq!(got, vec![0, 1, 2, 3, 4]);
+    }
 
     #[test]
     fn gap_overlaps_inner_edges_only() {

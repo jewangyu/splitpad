@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autoplace;
 mod autostart;
 mod config;
 mod drag;
@@ -36,6 +37,9 @@ fn cli(args: &[String]) -> Result<(), String> {
     let frame = win::visible_frame(hwnd).map_err(|e| e.to_string())?;
     let work = win::monitor_of(hwnd).map(|m| m.work);
     println!("frame {frame:?}\nwork  {work:?}");
+    println!("exe   {:?}\napp window {}", win::exe_name(hwnd), win::is_app_window(hwnd));
+    println!("placement {:?}", win::current_placement(hwnd).map_err(|e| e.to_string()));
+    println!("monitor key {:?}", win::monitor_of(hwnd).map(|m| m.key()));
     Ok(())
 }
 
@@ -50,6 +54,19 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("--zones-only") {
         app::run_zone_editor_only();
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--mosaic-preview") {
+        // Lists the windows Mosaic would tile and where, without moving anything.
+        for m in win::monitors() {
+            let wins = win::windows_on_monitor(m.handle);
+            let frames: Vec<layout::Rect> = wins.iter().map(|&h| win::visible_frame(h).unwrap_or(m.work)).collect();
+            let tiles = layout::mosaic_rects(m.work, wins.len());
+            println!("monitor {} ({} windows):", m.key(), wins.len());
+            for (tile, i) in tiles.iter().zip(layout::assign_tiles(&frames, &tiles)) {
+                println!("  {:?} -> {:?}", win::exe_name(wins[i]), tile);
+            }
+        }
         return;
     }
     if !args.is_empty() {

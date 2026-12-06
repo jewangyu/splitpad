@@ -181,12 +181,8 @@ pub fn tick() {
             unsafe {
                 let _ = GetCursorPos(&mut pt);
             }
-            let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            unsafe { GetMonitorInfoW(mon, &mut mi) }
-                .as_bool()
-                .then(|| layout::pick_zone(mi.rcWork.into(), &settings.zones, pt.x, pt.y))
-                .flatten()
+            win::monitor_at(pt.x, pt.y)
+                .and_then(|m| layout::pick_zone(m.work, settings.zones_for(&m.key()), pt.x, pt.y))
         } else {
             None
         };

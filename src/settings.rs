@@ -33,6 +33,12 @@ const ID_MODIFIER: i32 = 102;
 const ID_EDIT_FILE: usize = 300;
 const ID_DEFAULTS: usize = 301;
 const ID_ZONES: usize = 302;
+const ID_FORGET: usize = 303;
+const ID_APPS: i32 = 104;
+const LB_ADDSTRING: u32 = 0x180;
+const LB_RESETCONTENT: u32 = 0x184;
+const LB_GETCURSEL: u32 = 0x188;
+const LBS_NOTIFY: u32 = 0x1;
 const ID_HOTKEY0: i32 = 200;
 const ID_GAP: i32 = 103;
 
@@ -55,6 +61,9 @@ struct Ui {
     modifier: HWND,
     gap: HWND,
     edits: Vec<HWND>,
+    apps: HWND,
+    /// Exe names in the order shown in the apps list.
+    app_names: Vec<String>,
     client_h: i32,
 }
 
@@ -117,6 +126,46 @@ fn relayout(ui: &mut Ui, dpi: u32) {
         }
     }
     ui.font = font;
+}
+
+/// Refreshes the remembered-apps list from the settings in use.
+fn fill_apps(ui: &mut Ui) {
+    let cfg = app::current_config();
+    send(ui.apps, LB_RESETCONTENT, 0, 0);
+    ui.app_names.clear();
+    for (exe, p) in &cfg.apps {
+        let r = p.rect;
+        let what = if p.maximized {
+            "maximized".to_string()
+        } else {
+            format!("{:.0}% × {:.0}% at {:.0}%, {:.0}%", r.w, r.h, r.x, r.y)
+        };
+        let text = HSTRING::from(format!("{exe}    —    {what}, monitor {}", p.monitor + 1));
+        send(ui.apps, LB_ADDSTRING, 0, text.as_ptr() as isize);
+        ui.app_names.push(exe.clone());
+    }
+    if cfg.apps.is_empty() {
+        let text = HSTRING::from("(none yet: press Ctrl+Alt+Numpad + on a window)");
+        send(ui.apps, LB_ADDSTRING, 0, text.as_ptr() as isize);
+    }
+}
+
+fn forget_selected() {
+    let Some(name) = UI.with_borrow(|u| {
+        let ui = u.as_ref()?;
+        let i = send(ui.apps, LB_GETCURSEL, 0, 0);
+        (i >= 0).then(|| ui.app_names.get(i as usize).cloned()).flatten()
+    }) else {
+        return;
+    };
+    if let Err(e) = app::forget_app_by_name(&name) {
+        app::message_box(&e, MB_ICONERROR);
+    }
+    UI.with_borrow_mut(|u| {
+        if let Some(ui) = u {
+            fill_apps(ui);
+        }
+    });
 }
 
 /// Puts the values of `cfg` (and the current autostart state) into the controls.
@@ -198,6 +247,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             },
             ID_EDIT_FILE => app::open_config(),
             ID_ZONES => app::edit_zones(),
+            ID_FORGET => forget_selected(),
             ID_DEFAULTS => UI.with_borrow(|u| {
                 if let Some(ui) = u {
                     fill(ui, &Config::default_config());
@@ -322,12 +372,12 @@ pub fn show() {
 
         // Hotkeys, in two columns.
         y += 132;
-        let rows = ACTIONS.len().div_ceil(2) as i32;
+        // Left column: the nine numpad slots. Right column: everything else.
+        let rows = 9;
         let group_h = 30 + rows * ROW_H + 30;
         items.push((child(hwnd, w!("BUTTON"), "Hotkeys", BS_GROUPBOX, none, -1), [MARGIN, y, inner, group_h]));
         let mut edits = Vec::new();
         for (i, (_, label, _)) in ACTIONS.iter().enumerate() {
-            // Fill the left column first: numpad rows 7-8-9 / 4-5-6, then 1-2-3 and the rest.
             let (col, row) = if i < rows as usize { (0, i as i32) } else { (1, i as i32 - rows) };
             let x = MARGIN + 12 + col * (LABEL_W + EDIT_W + COL_GAP);
             let yy = y + 24 + row * ROW_H;
@@ -341,18 +391,27 @@ pub fn show() {
             [MARGIN + 12, y + 28 + rows * ROW_H, inner - 24, 20],
         ));
 
-        // Buttons.
+        // Remembered apps.
         y += group_h + 12;
+        let apps_h = 120;
+        items.push((child(hwnd, w!("BUTTON"), "Remembered app positions", BS_GROUPBOX, none, -1), [MARGIN, y, inner, apps_h]));
+        let apps = child(hwnd, w!("LISTBOX"), "", LBS_NOTIFY | tab | WS_VSCROLL.0, WS_EX_CLIENTEDGE, ID_APPS);
+        items.push((apps, [MARGIN + 12, y + 24, inner - 24 - 128, 84]));
+        items.push((child(hwnd, w!("BUTTON"), "Forget selected", tab, none, ID_FORGET as i32), [CLIENT_W - MARGIN - 12 - 120, y + 24, 120, 28]));
+
+        // Buttons.
+        y += apps_h + 12;
         items.push((child(hwnd, w!("BUTTON"), "Edit config file…", tab, none, ID_EDIT_FILE as i32), [MARGIN, y, 130, 28]));
         items.push((child(hwnd, w!("BUTTON"), "Restore defaults", tab, none, ID_DEFAULTS as i32), [MARGIN + 138, y, 130, 28]));
         items.push((child(hwnd, w!("BUTTON"), "Save", BS_DEFPUSHBUTTON | tab, none, ID_OK as i32), [CLIENT_W - MARGIN - 2 * 90 - 8, y, 90, 28]));
         items.push((child(hwnd, w!("BUTTON"), "Cancel", tab, none, ID_CANCEL as i32), [CLIENT_W - MARGIN - 90, y, 90, 28]));
         let client_h = y + 28 + MARGIN;
 
-        let mut ui = Ui { hwnd, font: HFONT::default(), items, autostart, drag, modifier, gap, edits, client_h };
+        let mut ui = Ui { hwnd, font: HFONT::default(), items, autostart, drag, modifier, gap, edits, apps, app_names: Vec::new(), client_h };
         let dpi = GetDpiForWindow(hwnd);
         relayout(&mut ui, dpi);
         fill(&ui, &app::current_config());
+        fill_apps(&mut ui);
 
         // Size for the client area and centre on the monitor under the cursor.
         let mut r = RECT { left: 0, top: 0, right: scale(CLIENT_W, dpi), bottom: scale(ui.client_h, dpi) };

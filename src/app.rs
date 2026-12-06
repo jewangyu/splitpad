@@ -1,5 +1,6 @@
 //! The tray application: hidden window, tray icon, global hotkeys, config file.
 
+use crate::autoplace;
 use crate::autostart;
 use crate::config::{self, Action, Config};
 use crate::drag;
@@ -101,22 +102,64 @@ pub fn current_config() -> Config {
     STATE.with_borrow(|s| s.as_ref().map(|s| s.config.clone())).unwrap_or_else(Config::default_config)
 }
 
-/// Saves new drag zones to the config file and applies them.
-pub fn save_zones(zones: Vec<crate::layout::Ratio>) -> Result<(), String> {
-    let mut cfg = current_config();
-    cfg.drag.zones = zones;
-    cfg.drag.custom_zones = true;
+/// Validates, writes and applies a changed config.
+pub fn save_config(cfg: &Config) -> Result<(), String> {
     let text = cfg.to_toml();
-    Config::parse(&text).map_err(|e| e.join("
-"))?;
+    Config::parse(&text).map_err(|e| e.join("\n"))?;
     std::fs::write(config_path(), text).map_err(|e| format!("Couldn't save {}: {e}", config_path().display()))?;
     reload();
     Ok(())
 }
 
-/// Opens the zone editor with the zones currently in use.
+/// Saves drag zones. With `monitor_key`, they apply to that monitor size only;
+/// without, they become the shared zones (and that monitor's own set is dropped).
+pub fn save_zones(zones: Vec<crate::layout::Ratio>, monitor_key: &str, this_monitor_only: bool) -> Result<(), String> {
+    let mut cfg = current_config();
+    if this_monitor_only {
+        cfg.drag.per_monitor.insert(monitor_key.to_string(), zones);
+    } else {
+        cfg.drag.zones = zones;
+        cfg.drag.custom_zones = true;
+        cfg.drag.per_monitor.remove(monitor_key);
+    }
+    save_config(&cfg)
+}
+
+/// Opens the zone editor on the monitor under the cursor.
 pub fn edit_zones() {
-    zone_editor::show(current_config().drag.zones, false);
+    zone_editor::show(&current_config().drag, false);
+}
+
+/// "Remember app spot": new windows of this program will open where this one is.
+fn remember_app(hwnd: HWND) -> Result<(), String> {
+    let exe = win::exe_name(hwnd).ok_or("Couldn't tell which program this window belongs to.")?;
+    let placement = win::current_placement(hwnd).map_err(|e| e.to_string())?;
+    let mut cfg = current_config();
+    cfg.apps.insert(exe.clone(), placement);
+    save_config(&cfg)?;
+    notify("Position remembered", &format!("New {exe} windows will open here. Press Ctrl+Alt+Numpad - to forget."));
+    Ok(())
+}
+
+fn forget_app(hwnd: HWND) -> Result<(), String> {
+    let exe = win::exe_name(hwnd).ok_or("Couldn't tell which program this window belongs to.")?;
+    let mut cfg = current_config();
+    if cfg.apps.remove(&exe).is_none() {
+        notify("Nothing to forget", &format!("No position is remembered for {exe}."));
+        return Ok(());
+    }
+    save_config(&cfg)?;
+    notify("Position forgotten", &format!("{exe} windows will open wherever they like again."));
+    Ok(())
+}
+
+/// Removes a remembered app (from the settings window).
+pub fn forget_app_by_name(exe: &str) -> Result<(), String> {
+    let mut cfg = current_config();
+    if cfg.apps.remove(exe).is_some() {
+        save_config(&cfg)?;
+    }
+    Ok(())
 }
 
 /// The app icon (for the settings window).
@@ -137,6 +180,7 @@ pub fn reload() {
                 return; // settings-only preview: no tray app running
             };
             drag::configure(hwnd, current_config().drag);
+            autoplace::configure(hwnd, current_config().apps);
             log(&format!("config reloaded, failed hotkeys: {failed:?}"));
             warn_failed(&failed);
         }
@@ -158,6 +202,18 @@ fn on_hotkey(id: usize) {
         log(&format!("hotkey id {id}: no binding"));
         return;
     };
+    if action == Action::Mosaic {
+        // Tile the monitor of the active window, or the one under the cursor
+        // when no app window is active (e.g. the desktop has focus).
+        let anchor = win::foreground().ok().unwrap_or_else(|| unsafe {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            WindowFromPoint(pt)
+        });
+        let r = win::mosaic(anchor, current_config().gap);
+        log(&format!("hotkey Mosaic: {}", r.map(|n| format!("{n} windows")).unwrap_or_else(|e| e.to_string())));
+        return;
+    }
     let hwnd = match win::foreground() {
         Ok(h) => h,
         Err(e) => {
@@ -177,6 +233,14 @@ fn on_hotkey(id: usize) {
         }
         Action::NextMonitor => win::move_to_monitor(hwnd, 1),
         Action::PrevMonitor => win::move_to_monitor(hwnd, -1),
+        Action::Mosaic => Ok(()), // handled above
+        Action::RememberApp | Action::ForgetApp => {
+            let r = if action == Action::RememberApp { remember_app(hwnd) } else { forget_app(hwnd) };
+            if let Err(e) = r {
+                message_box(&e, MB_ICONWARNING);
+            }
+            Ok(())
+        }
     };
     match result {
         Ok(()) => log(&format!("hotkey {action:?}: ok, window {:?}", hwnd.0)),
@@ -184,23 +248,26 @@ fn on_hotkey(id: usize) {
     }
 }
 
-/// Shows a "Splitpad is running" notification from the tray icon.
-fn notify_started(hwnd: HWND, failed: usize) {
-    let icon = STATE.with_borrow(|s| s.as_ref().unwrap().icon);
+/// Shows a notification from the tray icon.
+pub fn notify(title: &str, body: &str) {
+    let Some((hwnd, icon)) = STATE.with_borrow(|s| s.as_ref().map(|s| (s.app, s.icon))) else { return };
     let mut nid = tray_data(hwnd, icon);
     nid.uFlags = NIF_INFO;
-    let title: Vec<u16> = "Splitpad is running".encode_utf16().collect();
-    let body = if failed == 0 {
-        "Ctrl+Alt+Numpad 1-9 tiles the active window. Right-click the tray icon for options.".to_string()
-    } else {
-        format!("{failed} hotkey(s) couldn't be registered. See the warning.")
-    };
-    let body: Vec<u16> = body.encode_utf16().collect();
+    let title: Vec<u16> = title.encode_utf16().take(nid.szInfoTitle.len() - 1).collect();
+    let body: Vec<u16> = body.encode_utf16().take(nid.szInfo.len() - 1).collect();
     nid.szInfoTitle[..title.len()].copy_from_slice(&title);
     nid.szInfo[..body.len()].copy_from_slice(&body);
     nid.dwInfoFlags = NIIF_INFO;
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn notify_started(failed: usize) {
+    if failed == 0 {
+        notify("Splitpad is running", "Ctrl+Alt+Numpad 1-9 tiles the active window. Right-click the tray icon for options.");
+    } else {
+        notify("Splitpad is running", &format!("{failed} hotkey(s) couldn't be registered. See the warning."));
     }
 }
 
@@ -280,6 +347,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             _ => {}
         },
         WM_TIMER if wp.0 == drag::TIMER_ID => drag::tick(),
+        WM_TIMER if wp.0 == autoplace::TIMER_ID => autoplace::tick(),
         drag::WM_DRAG_DROP => {
             if let Some(r) = drag::drop_pending(current_config().gap) {
                 log(&format!("drag drop: {}", r.map(|_| "ok".to_string()).unwrap_or_else(|e| e.to_string())));
@@ -287,6 +355,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => unsafe {
             drag::shutdown();
+            autoplace::shutdown();
             let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd, HICON::default()));
             PostQuitMessage(0);
         },
@@ -389,11 +458,13 @@ pub fn run() {
 
         let failed = register_hotkeys(hwnd, &config);
         drag::configure(hwnd, config.drag.clone());
+        autoplace::mark_existing_seen(win::monitors().iter().flat_map(|m| win::windows_on_monitor(m.handle)));
+        autoplace::configure(hwnd, config.apps.clone());
         log(&format!("drag hook installed: {}", drag::hooked()));
         STATE.with_borrow_mut(|s| *s = Some(State { app: hwnd, config, icon: make_icon() }));
         add_tray(hwnd);
         log(&format!("hotkeys registered, failed: {failed:?}"));
-        notify_started(hwnd, failed.len());
+        notify_started(failed.len());
         warn_failed(&failed);
 
         let mut msg = MSG::default();
@@ -411,7 +482,7 @@ pub fn run() {
 
 /// Debug: opens only the zone editor, with nothing saved.
 pub fn run_zone_editor_only() {
-    zone_editor::show(Config::default_config().drag.zones, true);
+    zone_editor::show(&Config::default_config().drag, true);
     unsafe {
         let mut msg = MSG::default();
         while !zone_editor::window().is_invalid() && GetMessageW(&mut msg, None, 0, 0).as_bool() {

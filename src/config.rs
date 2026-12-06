@@ -1,4 +1,5 @@
-//! The TOML config file: hotkey bindings, drag-to-zone, optional layout overrides.
+//! The TOML config file: hotkeys, drag-to-zone (per monitor), remembered app
+//! placements and optional layout overrides.
 
 use crate::keys::{self, Hotkey};
 use crate::layout::{self, Ratio};
@@ -13,10 +14,17 @@ pub enum Action {
     ToggleMaximize,
     NextMonitor,
     PrevMonitor,
+    /// Tile every window on the monitor in a grid.
+    Mosaic,
+    /// Remember where the active window's app should open.
+    RememberApp,
+    /// Forget the active window's app placement.
+    ForgetApp,
 }
 
-/// Every action, with its config name and a label for the settings window.
-pub const ACTIONS: [(&str, &str, &str); 12] = [
+/// Every action, with its config name, a label for the settings window and
+/// its default hotkey.
+pub const ACTIONS: [(&str, &str, &str); 15] = [
     ("slot7", "Top left", "ctrl+alt+num7"),
     ("slot8", "Top", "ctrl+alt+num8"),
     ("slot9", "Top right", "ctrl+alt+num9"),
@@ -29,6 +37,9 @@ pub const ACTIONS: [(&str, &str, &str); 12] = [
     ("maximize", "Maximize / restore", "ctrl+alt+num0"),
     ("prev_monitor", "Previous monitor", "ctrl+alt+left"),
     ("next_monitor", "Next monitor", "ctrl+alt+right"),
+    ("mosaic", "Mosaic (tile all)", "ctrl+alt+m"),
+    ("remember_app", "Remember app spot", "ctrl+alt+numadd"),
+    ("forget_app", "Forget app spot", "ctrl+alt+numsubtract"),
 ];
 
 impl Action {
@@ -40,6 +51,9 @@ impl Action {
             "maximize" => Action::ToggleMaximize,
             "next_monitor" => Action::NextMonitor,
             "prev_monitor" => Action::PrevMonitor,
+            "mosaic" => Action::Mosaic,
+            "remember_app" => Action::RememberApp,
+            "forget_app" => Action::ForgetApp,
             _ => return None,
         })
     }
@@ -81,6 +95,35 @@ pub struct DragSettings {
     pub zones: Vec<Ratio>,
     /// True when zones came from the file rather than the defaults.
     pub custom_zones: bool,
+    /// Zones for particular monitors, keyed by monitor size like "3440x1440".
+    pub per_monitor: BTreeMap<String, Vec<Ratio>>,
+}
+
+impl DragSettings {
+    /// The zones used on a monitor: its own set if it has one, else the shared set.
+    pub fn zones_for(&self, monitor_key: &str) -> &[Ratio] {
+        self.per_monitor.get(monitor_key).map(Vec::as_slice).unwrap_or(&self.zones)
+    }
+}
+
+/// Where an app's windows open, remembered with the "Remember app spot" hotkey.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppPlacement {
+    /// Visible frame in percent of the monitor's work area.
+    pub rect: Ratio,
+    /// Monitor index, left to right (0 = leftmost).
+    pub monitor: usize,
+    pub maximized: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawApp {
+    rect: [f64; 4],
+    #[serde(default)]
+    monitor: usize,
+    #[serde(default)]
+    maximized: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -89,6 +132,8 @@ struct RawDrag {
     enabled: Option<bool>,
     modifier: Option<String>,
     zones: Option<Vec<[f64; 4]>>,
+    #[serde(default)]
+    per_monitor: BTreeMap<String, Vec<[f64; 4]>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -113,6 +158,8 @@ struct RawConfig {
     drag: RawDrag,
     #[serde(default)]
     layouts: BTreeMap<String, Vec<[f64; 4]>>,
+    #[serde(default)]
+    apps: BTreeMap<String, RawApp>,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +173,8 @@ pub struct Config {
     pub drag: DragSettings,
     /// Space between tiled windows in pixels; negative overlaps borders.
     pub gap: i32,
+    /// Remembered placements, keyed by lowercase exe name ("outlook.exe").
+    pub apps: BTreeMap<String, AppPlacement>,
 }
 
 fn check_rects(what: &str, rects: &[[f64; 4]]) -> Result<Vec<Ratio>, String> {
@@ -153,6 +202,7 @@ impl Config {
         let mut errors = Vec::new();
 
         let mut bindings: Vec<(Action, Hotkey, String)> = Vec::new();
+        let mut hotkey_specs = raw.hotkeys.clone();
         for (name, spec) in &raw.hotkeys {
             let Some(action) = Action::from_name(name) else {
                 errors.push(format!("[hotkeys] unknown action \"{name}\""));
@@ -170,6 +220,21 @@ impl Config {
                     }
                 }
                 Err(e) => errors.push(format!("[hotkeys] {name}: {e}")),
+            }
+        }
+
+        // Actions missing from the file (e.g. added in a newer version) get their
+        // default hotkey, unless that combination is already taken.
+        for (name, _, default) in ACTIONS {
+            if raw.hotkeys.contains_key(name) {
+                continue;
+            }
+            let (Some(action), Ok(hk)) = (Action::from_name(name), keys::parse(default)) else { continue };
+            if bindings.iter().any(|(_, h, _)| *h == hk) {
+                hotkey_specs.insert(name.to_string(), String::new());
+            } else {
+                bindings.push((action, hk, default.to_string()));
+                hotkey_specs.insert(name.to_string(), default.to_string());
             }
         }
 
@@ -205,14 +270,36 @@ impl Config {
                 }
             },
         };
-        let drag = DragSettings { enabled: raw.drag.enabled.unwrap_or(true), modifier, zones, custom_zones };
+        let mut per_monitor = BTreeMap::new();
+        for (key, z) in &raw.drag.per_monitor {
+            match check_rects(&format!("[drag.per_monitor] \"{key}\""), z) {
+                Ok(r) => {
+                    per_monitor.insert(key.clone(), r);
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        let drag = DragSettings { enabled: raw.drag.enabled.unwrap_or(true), modifier, zones, custom_zones, per_monitor };
+
+        let mut apps = BTreeMap::new();
+        for (exe, a) in &raw.apps {
+            match check_rects(&format!("[apps] \"{exe}\""), &[a.rect]) {
+                Ok(r) => {
+                    apps.insert(
+                        exe.to_lowercase(),
+                        AppPlacement { rect: r[0], monitor: a.monitor, maximized: a.maximized },
+                    );
+                }
+                Err(e) => errors.push(e),
+            }
+        }
         let gap = raw.general.gap.unwrap_or(DEFAULT_GAP);
         if !GAP_RANGE.contains(&gap) {
             errors.push(format!("[general] gap = {gap}: use a number from {} to {}", GAP_RANGE.start(), GAP_RANGE.end()));
         }
 
         if errors.is_empty() {
-            Ok(Config { bindings, hotkey_specs: raw.hotkeys, cycles, layout_overrides: raw.layouts, drag, gap })
+            Ok(Config { bindings, hotkey_specs, cycles, layout_overrides: raw.layouts, drag, gap, apps })
         } else {
             Err(errors)
         }
@@ -238,6 +325,26 @@ impl Config {
             out.push_str(&format!("zones = {}\n", rects_toml(self.drag.zones.iter().map(|r| [r.x, r.y, r.w, r.h]))));
         } else {
             out.push_str(DRAG_ZONES_EXAMPLE);
+        }
+        if !self.drag.per_monitor.is_empty() {
+            out.push_str("\n[drag.per_monitor]\n# Zones for one monitor size only (made with \"This monitor\" in the zone editor).\n");
+            for (key, z) in &self.drag.per_monitor {
+                out.push_str(&format!("{:?} = {}\n", key, rects_toml(z.iter().map(|r| [r.x, r.y, r.w, r.h]))));
+            }
+        }
+        out.push_str("\n[apps]\n");
+        out.push_str(APPS_HELP);
+        for (exe, a) in &self.apps {
+            out.push_str(&format!(
+                "{:?} = {{ rect = {}, monitor = {}, maximized = {} }}\n",
+                exe,
+                {
+                    let one = rects_toml(std::iter::once([a.rect.x, a.rect.y, a.rect.w, a.rect.h]));
+                    one[1..one.len() - 1].to_string()
+                },
+                a.monitor,
+                a.maximized
+            ));
         }
         out.push_str("\n[layouts]\n");
         out.push_str(LAYOUTS_HELP);
@@ -287,6 +394,12 @@ const DRAG_ZONES_EXAMPLE: &str = "\
 #          [0, 0, 50, 50], [50, 0, 50, 50], [0, 50, 50, 50], [50, 50, 50, 50]]
 ";
 
+const APPS_HELP: &str = "\
+# New windows of these apps open at the remembered spot. Add one by pressing
+# the \"Remember app spot\" hotkey on a window; remove it in Settings.
+# rect is [x, y, width, height] in percent; monitor 0 is the leftmost.
+";
+
 const LAYOUTS_HELP: &str = "\
 # Pressing a slot's hotkey again steps through its sizes. Each size is
 # [x, y, width, height] in percent of the screen's work area (the area
@@ -303,6 +416,7 @@ pub const DEFAULT_TOML: &str = concat!(
     "slot4 = \"ctrl+alt+num4\"\nslot5 = \"ctrl+alt+num5\"\nslot6 = \"ctrl+alt+num6\"\n",
     "slot1 = \"ctrl+alt+num1\"\nslot2 = \"ctrl+alt+num2\"\nslot3 = \"ctrl+alt+num3\"\n",
     "maximize = \"ctrl+alt+num0\"\nprev_monitor = \"ctrl+alt+left\"\nnext_monitor = \"ctrl+alt+right\"\n",
+    "mosaic = \"ctrl+alt+m\"\nremember_app = \"ctrl+alt+numadd\"\nforget_app = \"ctrl+alt+numsubtract\"\n",
     "\n[drag]\nenabled = true\nmodifier = \"shift\"\n",
 );
 
@@ -318,7 +432,7 @@ mod tests {
     #[test]
     fn default_config_parses() {
         let c = Config::default_config();
-        assert_eq!(c.bindings.len(), 12);
+        assert_eq!(c.bindings.len(), 15);
         assert_eq!(c.cycles[4].len(), 3);
         assert!(c.drag.enabled);
         assert_eq!(c.drag.modifier, DragModifier::Shift);
@@ -339,8 +453,10 @@ mod tests {
             "[hotkeys]\nslot1 = \"\"\nslot2 = \"ctrl+alt+j\"\n[layouts]\nslot2 = [[0, 0, 100, 100]]\n",
         )
         .unwrap();
-        assert_eq!(c.bindings.len(), 1);
-        assert_eq!(c.bindings[0].0, Action::Slot(2));
+        // slot1 is disabled; the other 14 actions have hotkeys (missing ones get defaults).
+        assert_eq!(c.bindings.len(), 14);
+        assert!(!c.bindings.iter().any(|b| b.0 == Action::Slot(1)));
+        assert!(c.bindings.iter().any(|b| b.0 == Action::Slot(2) && b.2 == "ctrl+alt+j"));
         assert_eq!(c.cycles[1], vec![Ratio::new(0.0, 0.0, 100.0, 100.0)]);
     }
 
@@ -366,6 +482,37 @@ mod tests {
     }
 
     #[test]
+    fn missing_actions_get_defaults() {
+        // An older file without the new actions still gets them...
+        let c = Config::parse("[hotkeys]\nslot1 = \"ctrl+alt+num1\"\n").unwrap();
+        assert_eq!(c.hotkey_specs.get("mosaic").unwrap(), "ctrl+alt+m");
+        assert!(c.bindings.iter().any(|b| b.0 == Action::Mosaic));
+        // ...unless the user already uses that combination for something else.
+        let c = Config::parse("[hotkeys]\nslot1 = \"ctrl+alt+m\"\n").unwrap();
+        assert_eq!(c.hotkey_specs.get("mosaic").unwrap(), "");
+        assert!(!c.bindings.iter().any(|b| b.0 == Action::Mosaic));
+    }
+
+    #[test]
+    fn apps_and_per_monitor_round_trip() {
+        let mut c = Config::default_config();
+        c.apps.insert(
+            "outlook.exe".into(),
+            AppPlacement { rect: Ratio::new(0.0, 0.0, 66.6667, 100.0), monitor: 1, maximized: false },
+        );
+        c.apps.insert("code.exe".into(), AppPlacement { rect: Ratio::new(0.0, 0.0, 100.0, 100.0), monitor: 0, maximized: true });
+        c.drag.per_monitor.insert("3440x1440".into(), layout::zone_preset("ultrawide"));
+        let text = c.to_toml();
+        let back = Config::parse(&text).unwrap_or_else(|e| panic!("{e:?}\n{text}"));
+        assert_eq!(back.apps, c.apps);
+        assert_eq!(back.drag.zones_for("3440x1440"), layout::zone_preset("ultrawide").as_slice());
+        assert_eq!(back.drag.zones_for("1920x1080"), layout::default_zones().as_slice());
+        // Exe names are matched case-insensitively.
+        let c = Config::parse("[apps]\n\"OUTLOOK.EXE\" = { rect = [0, 0, 50, 100] }\n").unwrap();
+        assert!(c.apps.contains_key("outlook.exe"));
+    }
+
+    #[test]
     fn rejects_unknown_section() {
         assert!(Config::parse("[hotkey]\nslot1 = \"ctrl+q\"\n").is_err());
     }
@@ -383,13 +530,13 @@ mod tests {
         assert_eq!(back.hotkey_specs.get("slot1").unwrap(), "ctrl+alt+1");
         assert_eq!(back.drag, c.drag);
         assert_eq!(back.cycles[4], vec![Ratio::new(10.0, 5.0, 80.0, 90.0)]);
-        assert_eq!(back.bindings.len(), 2);
+        assert_eq!(back.bindings.len(), 15);
     }
 
     #[test]
     fn initial_file_is_valid_and_complete() {
         let c = Config::parse(&initial_file()).unwrap();
-        assert_eq!(c.bindings.len(), 12);
+        assert_eq!(c.bindings.len(), 15);
         assert!(initial_file().contains("# Numpad keys only work while NumLock is on"));
     }
 }

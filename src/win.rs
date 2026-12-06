@@ -132,13 +132,29 @@ fn window_rect(hwnd: HWND) -> Result<Rect, PlaceError> {
 pub struct Monitor {
     pub handle: HMONITOR,
     pub work: Rect,
+    /// The whole monitor, including the taskbar.
+    pub full: Rect,
+}
+
+impl Monitor {
+    /// Identifies a monitor for per-monitor zones by its size, e.g. "3440x1440".
+    pub fn key(&self) -> String {
+        format!("{}x{}", self.full.width(), self.full.height())
+    }
 }
 
 fn monitor_info(h: HMONITOR) -> Option<Monitor> {
     let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe { GetMonitorInfoW(h, &mut mi) }
         .as_bool()
-        .then(|| Monitor { handle: h, work: mi.rcWork.into() })
+        .then(|| Monitor { handle: h, work: mi.rcWork.into(), full: mi.rcMonitor.into() })
+}
+
+/// The monitor containing a point.
+pub fn monitor_at(x: i32, y: i32) -> Option<Monitor> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::MonitorFromPoint;
+    monitor_info(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) })
 }
 
 pub fn monitor_of(hwnd: HWND) -> Option<Monitor> {
@@ -204,9 +220,125 @@ pub fn apply_cycle(hwnd: HWND, cycle: &[layout::Ratio], gap: i32) -> Result<Rect
 
 /// Work area of the monitor containing the point.
 pub fn work_area_at(x: i32, y: i32) -> Option<Rect> {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::Graphics::Gdi::MonitorFromPoint;
-    monitor_info(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) }).map(|m| m.work)
+    monitor_at(x, y).map(|m| m.work)
+}
+
+/// A normal app window: eligible, not owned by another window (so not a
+/// dialog), not a tool window, and with a title.
+pub fn is_app_window(hwnd: HWND) -> bool {
+    if check_eligible(hwnd).is_err() {
+        return false;
+    }
+    unsafe {
+        if GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
+            return false;
+        }
+        let ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+        if ex.contains(WS_EX_TOOLWINDOW) {
+            return false;
+        }
+        if !style(hwnd).contains(WS_CAPTION) {
+            return false;
+        }
+        GetWindowTextLengthW(hwnd) > 0
+    }
+}
+
+/// Lowercase file name of the program that owns the window, e.g. "outlook.exe".
+pub fn exe_name(hwnd: HWND) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(process);
+        ok.ok()?;
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit(['\\', '/']).next().map(|n| n.to_lowercase())
+    }
+}
+
+/// App windows on a monitor, not minimized, in z-order (topmost first).
+pub fn windows_on_monitor(mon: HMONITOR) -> Vec<HWND> {
+    unsafe extern "system" fn cb(hwnd: HWND, data: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
+        list.push(hwnd);
+        true.into()
+    }
+    let mut all: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut all as *mut _ as isize));
+    }
+    let own_pid = std::process::id();
+    all.into_iter()
+        .filter(|&h| unsafe { !IsIconic(h).as_bool() })
+        .filter(|&h| {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            pid != own_pid
+        })
+        .filter(|&h| is_app_window(h))
+        .filter(|&h| monitor_of(h).is_some_and(|m| m.handle == mon))
+        .collect()
+}
+
+/// Tiles every app window on the monitor of `hwnd` in a grid.
+pub fn mosaic(hwnd: HWND, gap: i32) -> Result<usize, PlaceError> {
+    let mon = monitor_of(hwnd).ok_or(PlaceError::NotEligible("no monitor"))?;
+    let windows = windows_on_monitor(mon.handle);
+    let frames: Vec<Rect> = windows.iter().map(|&h| visible_frame(h).unwrap_or(mon.work)).collect();
+    let tiles = layout::mosaic_rects(mon.work, windows.len());
+    for (tile, i) in tiles.iter().zip(layout::assign_tiles(&frames, &tiles)) {
+        // Keep going if one window refuses (e.g. it runs as administrator).
+        let _ = place(windows[i], layout::apply_gap(*tile, mon.work, gap));
+    }
+    Ok(windows.len())
+}
+
+/// Records where `hwnd` is: percent of its monitor's work area, monitor index, maximized.
+pub fn current_placement(hwnd: HWND) -> Result<crate::config::AppPlacement, PlaceError> {
+    let mon = monitor_of(hwnd).ok_or(PlaceError::NotEligible("no monitor"))?;
+    let index = monitors().iter().position(|m| m.handle == mon.handle).unwrap_or(0);
+    let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+    let frame = if maximized { mon.work } else { visible_frame(hwnd)? };
+    let w = mon.work.width().max(1) as f64;
+    let h = mon.work.height().max(1) as f64;
+    let pct = |v: f64| (v * 10000.0).round() / 100.0;
+    let clamp = |v: f64| v.clamp(0.0, 100.0);
+    let x = clamp(pct((frame.left - mon.work.left) as f64 / w));
+    let y = clamp(pct((frame.top - mon.work.top) as f64 / h));
+    let rw = clamp(pct(frame.width() as f64 / w)).min(100.0 - x).max(1.0);
+    let rh = clamp(pct(frame.height() as f64 / h)).min(100.0 - y).max(1.0);
+    Ok(crate::config::AppPlacement { rect: layout::Ratio::new(x, y, rw, rh), monitor: index, maximized })
+}
+
+/// Moves a window to a remembered placement. A missing monitor falls back to
+/// the one the window is on.
+pub fn apply_placement(hwnd: HWND, p: &crate::config::AppPlacement) -> Result<(), PlaceError> {
+    let mons = monitors();
+    let mon = mons
+        .get(p.monitor)
+        .copied()
+        .or_else(|| monitor_of(hwnd))
+        .ok_or(PlaceError::NotEligible("no monitor"))?;
+    // Remembered spots are restored exactly as recorded (no gap adjustment),
+    // so what you saved is what you get.
+    place(hwnd, p.rect.resolve(mon.work))?;
+    if p.maximized {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+    }
+    Ok(())
 }
 
 pub fn toggle_maximize(hwnd: HWND) {
